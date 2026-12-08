@@ -1,4 +1,4 @@
-// built-pass
+// build-pass
 
 use spirv_std::glam::*;
 use spirv_std::spirv;

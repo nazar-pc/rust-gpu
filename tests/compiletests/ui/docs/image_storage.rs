@@ -1,4 +1,4 @@
-// built-pass
+// build-pass
 // compile-flags: -C target-feature=+StorageImageWriteWithoutFormat
 
 use spirv_std::Sampler;

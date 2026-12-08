@@ -1,4 +1,4 @@
-// build-pass
+// build-fail
 // compile-flags: -C target-feature=+GroupNonUniform,+GroupNonUniformArithmetic,+GroupNonUniformClustered,+ext:SPV_KHR_vulkan_memory_model
 // normalize-stderr-test "\S*/crates/spirv-std/src/" -> "$$SPIRV_STD_SRC/"
 // normalize-stderr-test "crates/spirv-std/src/" -> "$$SPIRV_STD_SRC/"

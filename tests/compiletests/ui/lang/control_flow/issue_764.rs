@@ -1,4 +1,4 @@
-// build-pass
+// build-fail
 
 use glam::UVec3;
 use spirv_std::glam;

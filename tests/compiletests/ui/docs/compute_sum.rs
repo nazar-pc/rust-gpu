@@ -1,4 +1,4 @@
-// built-pass
+// build-pass
 // compile-flags: -C target-feature=+GroupNonUniform,+GroupNonUniformArithmetic,+ext:SPV_KHR_vulkan_memory_model
 
 use spirv_std::glam::*;
