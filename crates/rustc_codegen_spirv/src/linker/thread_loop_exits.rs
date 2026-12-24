@@ -1,8 +1,8 @@
-//! Turn loop iterations which provably end the loop into direct branches to the loop's merge block.
+//! Leave loops with a direct branch to the merge block, instead of going through the back-edge.
 //!
 //! Rust `for` loops go through `Option`: `Iterator::next()` picks `Some`/`None`, then `match` checks
-//! which of them it was. Structurization on top of that only leaves loops from the back-edge, with
-//! everything else expressed as (nested) selections, so all loops end up looking like this:
+//! which of them it was. SPIR-T loops can also only be left from the back-edge, so everything else
+//! becomes (nested) selections. The result is that all loops look like this:
 //! ```text
 //! loop {
 //!     let next = if i < n { (1, i) } else { (0, undef) };
@@ -12,14 +12,16 @@
 //! ```
 //!
 //! Drivers don't see through that, which prevents them from finding induction variables and trip
-//! counts, and leaves the conditions to be computed several times at runtime. This pass produces the
-//! loop one would have written by hand:
+//! counts, and leaves the condition to be checked several times at runtime. This pass adds the exit
+//! one would have written by hand:
 //! ```text
 //! loop {
-//!     if !(i < n) { break }
-//!     body(i)
+//!     let next = if i < n { (1, i) } else { break };
+//!     if next.0 != 0 { body(next.1) }
+//!     if !(next.0 != 0) { break }
 //! }
 //! ```
+//! Remaining checks are always true after that and are easy to remove for `spirv-opt` and drivers.
 //!
 //! This is a special case of jump threading. For every unconditional branch inside of a loop, the
 //! path following it is evaluated using values which are known when arriving from that specific
@@ -27,126 +29,64 @@
 //! directly. Leaving a loop from arbitrarily nested selections is allowed by structured control-flow
 //! rules, hence there is no need to duplicate or restructure anything.
 
+use super::dce::instruction_is_pure;
 use super::simple_passes::outgoing_edges;
 use rspirv::dr::{Block, Function, Instruction, Module, ModuleHeader, Operand};
 use rspirv::spirv::{Op, Word};
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap};
 
-/// Limit for the number of definitions looked at when evaluating a condition.
-const MAX_EVAL_STEPS: usize = 256;
-
-/// Returns the number of threaded edges.
-pub fn thread_loop_exits(module: &mut Module) -> usize {
+pub fn thread_loop_exits(module: &mut Module) {
     let header = module.header.as_mut().unwrap();
     let globals = module
         .types_global_values
         .iter()
-        .filter_map(|inst| Some((inst.result_id?, inst.clone())))
+        .filter_map(|inst| Some((inst.result_id?, inst)))
         .collect::<FxHashMap<_, _>>();
 
-    module
-        .functions
-        .iter_mut()
-        .map(|func| thread_loop_exits_in_function(header, &globals, func))
-        .sum()
-}
+    for func in &mut module.functions {
+        // Structurization can leave unreachable merge blocks behind, values used there don't have to
+        // be available, so such blocks must not be taken into account
+        let entry = func.blocks[0].label_id().unwrap();
+        let reachable = reachable_blocks(&blocks_by_label(func), entry, None);
 
-fn thread_loop_exits_in_function(
-    header: &mut ModuleHeader,
-    globals: &FxHashMap<Word, Instruction>,
-    func: &mut Function,
-) -> usize {
-    let mut threaded = 0;
-    // Structured control-flow implies that outer loops come before the ones nested in them, visiting
-    // inner loops first means values leaving several loops at once are handled correctly
-    for header_idx in (0..func.blocks.len()).rev() {
-        let Some(loop_) = Loop::find(func, header_idx) else {
-            continue;
-        };
-        let exits = find_exits(globals, func, &loop_);
-        if exits.is_empty() || !close_over_loop_values(header, globals, func, &loop_) {
-            continue;
-        }
-        // Every threaded edge changes `OpPhi`s and predecessors, hence paths are not reused
-        for exit_block in exits {
-            threaded += usize::from(thread_exit(header, globals, func, &loop_, exit_block));
-        }
-    }
-    threaded
-}
-
-struct Loop {
-    merge: Word,
-    /// Labels of all blocks that belong to the loop, including nested loops
-    body: FxHashSet<Word>,
-    /// Labels of the blocks directly in this loop which can branch to the merge block
-    can_exit: Vec<Word>,
-}
-
-impl Loop {
-    fn find(func: &Function, header_idx: usize) -> Option<Self> {
-        let header_block = &func.blocks[header_idx];
-        let (merge, continue_target) = loop_merge(header_block)?;
-        let blocks = blocks_by_label(func);
-        let header = header_block.label_id().unwrap();
-
-        let reachable = |from: Word, stop: &[Word]| {
-            let mut visited = FxHashSet::default();
-            let mut queue = vec![from];
-            while let Some(label) = queue.pop() {
-                if !stop.contains(&label) && visited.insert(label) {
-                    queue.extend(outgoing_edges(blocks[&label]));
-                }
-            }
-            visited
-        };
-
-        let body = reachable(header, &[merge]);
-        // Only the back-edge block is allowed to leave the loop from the continue construct
-        let mut excluded = reachable(continue_target, &[header, merge]);
-        for block in &func.blocks {
-            let label = block.label_id().unwrap();
-            if label == header || !body.contains(&label) {
-                continue;
-            }
-            if let Some((nested_merge, _)) = loop_merge(block) {
-                excluded.extend(reachable(label, &[nested_merge]));
-            }
-            // HACK leaving a loop from a nested `OpSwitch` is allowed, but `naga` turns it into
-            // `Statement::Break`, which only leaves the innermost loop *or* switch
-            if let [.., merge_inst, terminator] = &block.instructions[..]
-                && merge_inst.class.opcode == Op::SelectionMerge
-                && terminator.class.opcode == Op::Switch
+        // Outer loops come before the ones nested in them. Processing inner loops first means values
+        // leaving several loops are handled one loop at a time.
+        let mut nested_loops = FxHashSet::default();
+        for block_idx in (0..func.blocks.len()).rev() {
+            let block = &func.blocks[block_idx];
+            if let Some((merge, continue_target)) = loop_merge(block)
+                && reachable.contains(&block.label_id().unwrap())
             {
-                let switch_merge = merge_inst.operands[0].unwrap_id_ref();
-                for target in outgoing_edges(block) {
-                    excluded.extend(reachable(target, &[switch_merge, continue_target, merge]));
+                let body = reachable_blocks(
+                    &blocks_by_label(func),
+                    block.label_id().unwrap(),
+                    Some(merge),
+                );
+                if let Some(exits) = LoopExits::find(
+                    &globals,
+                    func,
+                    &reachable,
+                    &body,
+                    |label| label != continue_target && !nested_loops.contains(&label),
+                    merge,
+                ) {
+                    exits.thread(header, func, &reachable, &body, merge);
                 }
+                nested_loops.extend(body);
             }
         }
-        let can_exit = func
-            .blocks
-            .iter()
-            .map(|block| block.label_id().unwrap())
-            .filter(|label| body.contains(label) && !excluded.contains(label))
-            .collect();
-
-        Some(Self {
-            merge,
-            body,
-            can_exit,
-        })
     }
 }
 
+/// Returns merge block and continue target if `block` is a loop header.
 fn loop_merge(block: &Block) -> Option<(Word, Word)> {
-    let merge_inst = block.instructions.iter().rev().nth(1)?;
-    (merge_inst.class.opcode == Op::LoopMerge).then(|| {
-        (
-            merge_inst.operands[0].unwrap_id_ref(),
-            merge_inst.operands[1].unwrap_id_ref(),
-        )
-    })
+    match &block.instructions[..] {
+        [.., inst, _] if inst.class.opcode == Op::LoopMerge => Some((
+            inst.operands[0].unwrap_id_ref(),
+            inst.operands[1].unwrap_id_ref(),
+        )),
+        _ => None,
+    }
 }
 
 fn blocks_by_label(func: &Function) -> FxHashMap<Word, &Block> {
@@ -156,210 +96,20 @@ fn blocks_by_label(func: &Function) -> FxHashMap<Word, &Block> {
         .collect()
 }
 
-fn predecessors(func: &Function) -> FxHashMap<Word, Vec<Word>> {
-    let mut predecessors = FxHashMap::<_, Vec<_>>::default();
-    for block in &func.blocks {
-        let label = block.label_id().unwrap();
-        for target in outgoing_edges(block) {
-            let preds = predecessors.entry(target).or_default();
-            if !preds.contains(&label) {
-                preds.push(label);
-            }
+/// Labels of blocks reachable from the block `from` (including itself) without entering `stop`.
+fn reachable_blocks(
+    blocks: &FxHashMap<Word, &Block>,
+    from: Word,
+    stop: Option<Word>,
+) -> FxHashSet<Word> {
+    let mut reachable = FxHashSet::default();
+    let mut queue = vec![from];
+    while let Some(label) = queue.pop() {
+        if Some(label) != stop && reachable.insert(label) {
+            queue.extend(outgoing_edges(blocks[&label]));
         }
     }
-    predecessors
-}
-
-/// A side-effect-free path that starts at a specific edge and ends with leaving the loop.
-struct ExitPath<'a> {
-    globals: &'a FxHashMap<Word, Instruction>,
-    /// Definitions in the function together with labels of blocks they are in
-    defs: &'a FxHashMap<Word, (Word, &'a Instruction)>,
-    /// Labels of the blocks on the path
-    visited: FxHashSet<Word>,
-    /// `OpPhi`s on the path and what they are for this specific path
-    phis: FxHashMap<Word, Word>,
-    /// Conditions known from branches that lead to the start of the path
-    facts: FxHashMap<Word, bool>,
-}
-
-impl ExitPath<'_> {
-    /// Follow the edge `from -> to` until reaching the merge block of the loop.
-    fn follow(
-        &mut self,
-        blocks: &FxHashMap<Word, &Block>,
-        merge: Word,
-        mut from: Word,
-        mut to: Word,
-    ) -> Option<Word> {
-        while to != merge {
-            let block = blocks[&to];
-            if loop_merge(block).is_some() || !self.visited.insert(to) {
-                return None;
-            }
-
-            // `OpPhi`s in the same block can't observe each other
-            let mut phis = Vec::new();
-            let (terminator, instructions) = block.instructions.split_last().unwrap();
-            for inst in instructions {
-                match inst.class.opcode {
-                    Op::Phi => {
-                        let value = phi_value(inst, from)?;
-                        let value = self.phis.get(&value).copied().unwrap_or(value);
-                        phis.push((inst.result_id.unwrap(), value));
-                    }
-                    Op::Load if inst.operands.len() == 1 => {}
-                    Op::Line | Op::NoLine | Op::SelectionMerge => {}
-                    opcode if is_pure(opcode) => {}
-                    _ => return None,
-                }
-            }
-            self.phis.extend(phis);
-
-            from = to;
-            to = match terminator.class.opcode {
-                Op::Branch => terminator.operands[0].unwrap_id_ref(),
-                Op::BranchConditional => {
-                    let condition = terminator.operands[0].unwrap_id_ref();
-                    let condition = self.eval(condition, &[], &mut { MAX_EVAL_STEPS })?;
-                    terminator.operands[if condition != 0 { 1 } else { 2 }].unwrap_id_ref()
-                }
-                _ => return None,
-            };
-        }
-        Some(from)
-    }
-
-    /// Evaluate a boolean or a 32-bit integer nested in the value `id` at `indices`.
-    fn eval(&self, id: Word, indices: &[u32], steps: &mut usize) -> Option<u32> {
-        *steps = steps.checked_sub(1)?;
-        if indices.is_empty()
-            && let Some(&fact) = self.facts.get(&id)
-        {
-            return Some(u32::from(fact));
-        }
-        if let Some(&value) = self.phis.get(&id) {
-            return self.eval(value, indices, steps);
-        }
-        let inst = match self.defs.get(&id) {
-            Some((_, inst)) => inst,
-            None => self.globals.get(&id)?,
-        };
-        let operand = |i: usize| inst.operands[i].id_ref_any();
-        let mut eval = |i: usize| self.eval(operand(i)?, &[], steps);
-        let bool = |value: bool| Some(u32::from(value));
-
-        match inst.class.opcode {
-            Op::ConstantTrue => Some(1),
-            Op::ConstantFalse | Op::ConstantNull => Some(0),
-            Op::Constant => match inst.operands[..] {
-                [Operand::LiteralBit32(value)] if self.is_u32(inst.result_type?) => Some(value),
-                _ => None,
-            },
-            Op::CompositeConstruct | Op::ConstantComposite => {
-                // Vectors can be constructed from other vectors, in which case operands do not
-                // correspond to indices
-                if self.globals.get(&inst.result_type?)?.class.opcode == Op::TypeVector {
-                    return None;
-                }
-                let (&first, rest) = indices.split_first()?;
-                self.eval(operand(first as usize)?, rest, steps)
-            }
-            Op::CompositeExtract => {
-                let mut nested = literals(&inst.operands[1..]);
-                nested.extend(indices);
-                self.eval(operand(0)?, &nested, steps)
-            }
-            Op::CompositeInsert => {
-                let inserted = literals(&inst.operands[2..]);
-                if let Some(rest) = indices.strip_prefix(&inserted[..]) {
-                    self.eval(operand(0)?, rest, steps)
-                } else if inserted.starts_with(indices) {
-                    None
-                } else {
-                    self.eval(operand(1)?, indices, steps)
-                }
-            }
-            Op::Select => {
-                let chosen = if eval(0)? != 0 { 1 } else { 2 };
-                self.eval(operand(chosen)?, indices, steps)
-            }
-            Op::Bitcast => {
-                let from = match self.defs.get(&operand(0)?) {
-                    Some((_, inst)) => inst.result_type?,
-                    None => self.globals.get(&operand(0)?)?.result_type?,
-                };
-                (self.is_u32(from) && self.is_u32(inst.result_type?)).then(|| eval(0))?
-            }
-            Op::LogicalNot => bool(eval(0)? == 0),
-            Op::LogicalAnd => match (eval(0), eval(1)) {
-                (Some(0), _) | (_, Some(0)) => Some(0),
-                (Some(_), Some(_)) => Some(1),
-                _ => None,
-            },
-            Op::LogicalOr => match (eval(0), eval(1)) {
-                (Some(1), _) | (_, Some(1)) => Some(1),
-                (Some(_), Some(_)) => Some(0),
-                _ => None,
-            },
-            Op::IEqual | Op::LogicalEqual => bool(eval(0)? == eval(1)?),
-            Op::INotEqual | Op::LogicalNotEqual => bool(eval(0)? != eval(1)?),
-            Op::ULessThan => bool(eval(0)? < eval(1)?),
-            Op::ULessThanEqual => bool(eval(0)? <= eval(1)?),
-            Op::UGreaterThan => bool(eval(0)? > eval(1)?),
-            Op::UGreaterThanEqual => bool(eval(0)? >= eval(1)?),
-            _ => None,
-        }
-    }
-
-    fn is_u32(&self, ty: Word) -> bool {
-        self.globals.get(&ty).is_some_and(|ty| {
-            ty.class.opcode == Op::TypeInt && ty.operands[0].unwrap_literal_bit32() == 32
-        })
-    }
-
-    /// Make the value `id`, which is available at the end of the path, available at its start, by
-    /// appending clones of instructions on the path to `cloned`.
-    fn hoist(
-        &self,
-        header: &mut ModuleHeader,
-        cloned: &mut Vec<Instruction>,
-        hoisted: &mut FxHashMap<Word, Word>,
-        id: Word,
-    ) -> Option<Word> {
-        if let Some(&id) = hoisted.get(&id) {
-            return Some(id);
-        }
-        if let Some(&value) = self.phis.get(&id) {
-            return self.hoist(header, cloned, hoisted, value);
-        }
-        let inst = match self.defs.get(&id) {
-            Some((label, inst)) if self.visited.contains(label) => *inst,
-            // Everything else that is available at the end of the path is available at its start too
-            _ => return Some(id),
-        };
-        if !is_pure(inst.class.opcode) {
-            return None;
-        }
-        let mut inst = inst.clone();
-        for operand in &mut inst.operands {
-            if let Some(id) = operand.id_ref_any_mut() {
-                *id = self.hoist(header, cloned, hoisted, *id)?;
-            }
-        }
-        let new_id = super::id(header);
-        inst.result_id = Some(new_id);
-        cloned.push(inst);
-        hoisted.insert(id, new_id);
-        Some(new_id)
-    }
-}
-
-fn literals(operands: &[Operand]) -> Vec<u32> {
-    operands
-        .iter()
-        .map(|operand| operand.unwrap_literal_bit32())
-        .collect()
+    reachable
 }
 
 fn phi_value(phi: &Instruction, pred: Word) -> Option<Word> {
@@ -369,211 +119,220 @@ fn phi_value(phi: &Instruction, pred: Word) -> Option<Word> {
         .map(|incoming| incoming[0].unwrap_id_ref())
 }
 
-fn is_pure(opcode: Op) -> bool {
-    matches!(
-        opcode,
-        Op::Undef
-            | Op::AccessChain
-            | Op::InBoundsAccessChain
-            | Op::CompositeConstruct
-            | Op::CompositeExtract
-            | Op::CompositeInsert
-            | Op::CopyObject
-            | Op::Bitcast
-            | Op::UConvert
-            | Op::SConvert
-            | Op::SNegate
-            | Op::IAdd
-            | Op::ISub
-            | Op::IMul
-            | Op::UDiv
-            | Op::SDiv
-            | Op::UMod
-            | Op::SRem
-            | Op::SMod
-            | Op::ShiftLeftLogical
-            | Op::ShiftRightLogical
-            | Op::ShiftRightArithmetic
-            | Op::BitwiseAnd
-            | Op::BitwiseOr
-            | Op::BitwiseXor
-            | Op::Not
-            | Op::LogicalAnd
-            | Op::LogicalOr
-            | Op::LogicalNot
-            | Op::LogicalEqual
-            | Op::LogicalNotEqual
-            | Op::Select
-            | Op::IEqual
-            | Op::INotEqual
-            | Op::ULessThan
-            | Op::ULessThanEqual
-            | Op::UGreaterThan
-            | Op::UGreaterThanEqual
-            | Op::SLessThan
-            | Op::SLessThanEqual
-            | Op::SGreaterThan
-            | Op::SGreaterThanEqual
-    )
+/// Branch that can go to the merge block of the loop directly.
+struct Exit {
+    /// Label of the block with the branch
+    from: Word,
+    /// Current target of the branch
+    target: Word,
+    /// Values for `LoopExits::escaping`, followed by values for existing `OpPhi`s in the merge block
+    incoming: Vec<Word>,
 }
 
-fn definitions(func: &Function) -> FxHashMap<Word, (Word, &Instruction)> {
-    func.blocks
-        .iter()
-        .flat_map(|block| {
+struct LoopExits {
+    exits: Vec<Exit>,
+    /// Values defined in the loop that are used after it, together with their types.
+    ///
+    /// They will need `OpPhi`s in the merge block, since once there are more ways to reach the merge
+    /// block, their definitions might not dominate it anymore.
+    escaping: Vec<(Word, Word)>,
+    merge_preds: Vec<Word>,
+}
+
+impl LoopExits {
+    /// Returns `None` if there is nothing to do.
+    fn find(
+        globals: &FxHashMap<Word, &Instruction>,
+        func: &Function,
+        reachable: &FxHashSet<Word>,
+        body: &FxHashSet<Word>,
+        is_candidate: impl Fn(Word) -> bool,
+        merge: Word,
+    ) -> Option<Self> {
+        let blocks = blocks_by_label(func);
+        let mut defs = FxHashMap::default();
+        let mut preds = FxHashMap::<_, Vec<_>>::default();
+        let mut in_switch = FxHashSet::default();
+        for block in &func.blocks {
             let label = block.label_id().unwrap();
-            block
+            if !reachable.contains(&label) {
+                continue;
+            }
+            for inst in &block.instructions {
+                if let Some(id) = inst.result_id {
+                    defs.insert(id, (label, inst));
+                }
+            }
+            for target in outgoing_edges(block) {
+                let preds = preds.entry(target).or_default();
+                if preds.last() != Some(&label) {
+                    preds.push(label);
+                }
+            }
+            // HACK leaving a loop from a nested `OpSwitch` is allowed, but `naga` turns that into
+            // leaving just the switch, see <https://github.com/gfx-rs/wgpu/issues/11163>
+            if let [.., merge_inst, terminator] = &block.instructions[..]
+                && terminator.class.opcode == Op::Switch
+                && body.contains(&label)
+            {
+                let switch_merge = Some(merge_inst.operands[0].unwrap_id_ref());
+                for target in outgoing_edges(block) {
+                    in_switch.extend(reachable_blocks(&blocks, target, switch_merge));
+                }
+            }
+        }
+
+        let mut escaping = FxIndexMap::default();
+        for block in &func.blocks {
+            let label = block.label_id().unwrap();
+            if !reachable.contains(&label) || body.contains(&label) {
+                continue;
+            }
+            for inst in &block.instructions {
+                // `OpPhi`s in the merge block use values at the end of the loop, not after it
+                if label == merge && inst.class.opcode == Op::Phi {
+                    continue;
+                }
+                for id in inst.operands.iter().filter_map(Operand::id_ref_any) {
+                    if let Some((def_label, def)) = defs.get(&id)
+                        && body.contains(def_label)
+                    {
+                        escaping.insert(id, def.result_type.unwrap());
+                    }
+                }
+            }
+        }
+        if !escaping.values().all(|&ty| can_be_phi(globals, ty)) {
+            return None;
+        }
+        let escaping = Vec::from_iter(escaping);
+
+        let mut exits = Vec::new();
+        for block in &func.blocks {
+            let from = block.label_id().unwrap();
+            let terminator = block.instructions.last().unwrap();
+            if !body.contains(&from)
+                || !is_candidate(from)
+                || in_switch.contains(&from)
+                || terminator.class.opcode != Op::Branch
+                || loop_merge(block).is_some()
+            {
+                continue;
+            }
+            let target = terminator.operands[0].unwrap_id_ref();
+            // Everything has to remain reachable
+            if target == merge || preds[&target].len() < 2 {
+                continue;
+            }
+
+            let mut path = ExitPath {
+                globals,
+                defs: &defs,
+                visited: FxHashSet::default(),
+                phis: FxHashMap::default(),
+                facts: dominating_facts(&blocks, &preds, from),
+            };
+            let Some(last) = path.follow(&blocks, merge, from, target) else {
+                continue;
+            };
+            let merge_phis = blocks[&merge]
                 .instructions
                 .iter()
-                .filter_map(move |inst| Some((inst.result_id?, (label, inst))))
-        })
-        .collect()
-}
-
-/// Conditions known in the block `label` due to branches dominating it.
-fn dominating_facts(
-    blocks: &FxHashMap<Word, &Block>,
-    predecessors: &FxHashMap<Word, Vec<Word>>,
-    mut label: Word,
-) -> FxHashMap<Word, bool> {
-    let mut facts = FxHashMap::default();
-    while let Some(&[pred]) = predecessors.get(&label).map(Vec::as_slice) {
-        let terminator = blocks[&pred].instructions.last().unwrap();
-        if terminator.class.opcode == Op::BranchConditional {
-            let [condition, if_true, if_false] =
-                [0, 1, 2].map(|i| terminator.operands[i].unwrap_id_ref());
-            if if_true != if_false {
-                facts.entry(condition).or_insert(label == if_true);
+                .filter(|inst| inst.class.opcode == Op::Phi);
+            let incoming = escaping
+                .iter()
+                .map(|&(id, _)| Some(id))
+                .chain(merge_phis.map(|phi| phi_value(phi, last)))
+                .map(|id| path.value_at_start(id?))
+                .collect::<Option<Vec<_>>>();
+            if let Some(incoming) = incoming {
+                preds.get_mut(&target).unwrap().retain(|&pred| pred != from);
+                exits.push(Exit {
+                    from,
+                    target,
+                    incoming,
+                });
             }
         }
-        label = pred;
-    }
-    facts
-}
 
-/// Labels of blocks in the loop, branch at the end of which can go directly to the merge block.
-fn find_exits(globals: &FxHashMap<Word, Instruction>, func: &Function, loop_: &Loop) -> Vec<Word> {
-    let blocks = blocks_by_label(func);
-    let defs = definitions(func);
-    let predecessors = predecessors(func);
-
-    loop_
-        .can_exit
-        .iter()
-        .copied()
-        .filter(|&label| {
-            find_exit_path(globals, &blocks, &defs, &predecessors, loop_, label).is_some()
+        (!exits.is_empty()).then(|| Self {
+            exits,
+            escaping,
+            merge_preds: preds.remove(&merge).unwrap_or_default(),
         })
-        .collect()
-}
-
-/// Returns the path together with the label of its last block.
-fn find_exit_path<'a>(
-    globals: &'a FxHashMap<Word, Instruction>,
-    blocks: &FxHashMap<Word, &Block>,
-    defs: &'a FxHashMap<Word, (Word, &'a Instruction)>,
-    predecessors: &FxHashMap<Word, Vec<Word>>,
-    loop_: &Loop,
-    label: Word,
-) -> Option<(ExitPath<'a>, Word)> {
-    let block = blocks[&label];
-    let terminator = block.instructions.last().unwrap();
-    if terminator.class.opcode != Op::Branch || loop_merge(block).is_some() {
-        return None;
     }
-    let target = terminator.operands[0].unwrap_id_ref();
-    // Nothing to gain without other predecessors, the target would only become unreachable
-    if target == loop_.merge || predecessors[&target].len() < 2 {
-        return None;
-    }
-    let mut path = ExitPath {
-        globals,
-        defs,
-        visited: FxHashSet::default(),
-        phis: FxHashMap::default(),
-        facts: dominating_facts(blocks, predecessors, label),
-    };
-    let last = path.follow(blocks, loop_.merge, label, target)?;
-    Some((path, last))
-}
 
-/// Make sure values defined in the loop are only used after it through `OpPhi`s in the merge block,
-/// since once there are more ways to reach the merge block, they might not dominate it anymore.
-///
-/// Returns `false` if that is not possible.
-fn close_over_loop_values(
-    header: &mut ModuleHeader,
-    globals: &FxHashMap<Word, Instruction>,
-    func: &mut Function,
-    loop_: &Loop,
-) -> bool {
-    let defs = definitions(func);
-    let mut escaping = Vec::new();
-    let mut seen = FxHashSet::default();
-    for block in &func.blocks {
-        let label = block.label_id().unwrap();
-        if loop_.body.contains(&label) {
-            continue;
+    fn thread(
+        self,
+        header: &mut ModuleHeader,
+        func: &mut Function,
+        reachable: &FxHashSet<Word>,
+        body: &FxHashSet<Word>,
+        merge: Word,
+    ) {
+        let mut replacements = FxHashMap::default();
+        let mut new_phis = Vec::new();
+        for (id, ty) in self.escaping {
+            let phi_id = super::id(header);
+            replacements.insert(id, phi_id);
+            let incoming = self
+                .merge_preds
+                .iter()
+                .flat_map(|&pred| [Operand::IdRef(id), Operand::IdRef(pred)])
+                .collect();
+            new_phis.push(Instruction::new(Op::Phi, Some(ty), Some(phi_id), incoming));
         }
-        for inst in &block.instructions {
-            if label == loop_.merge && inst.class.opcode == Op::Phi {
-                continue;
+
+        for block in &mut func.blocks {
+            let label = block.label_id().unwrap();
+            if reachable.contains(&label) && !body.contains(&label) {
+                for inst in &mut block.instructions {
+                    if label == merge && inst.class.opcode == Op::Phi {
+                        continue;
+                    }
+                    for id in inst.operands.iter_mut().filter_map(Operand::id_ref_any_mut) {
+                        if let Some(&replacement) = replacements.get(id) {
+                            *id = replacement;
+                        }
+                    }
+                }
             }
-            for id in inst.operands.iter().filter_map(Operand::id_ref_any) {
-                if let Some((def_label, def)) = defs.get(&id)
-                    && loop_.body.contains(def_label)
-                    && seen.insert(id)
-                {
-                    escaping.push((id, def.result_type.unwrap()));
+            if label == merge {
+                block.instructions.splice(0..0, new_phis.drain(..));
+            }
+
+            for exit in &self.exits {
+                if label == exit.from {
+                    let terminator = block.instructions.last_mut().unwrap();
+                    terminator.operands[0] = Operand::IdRef(merge);
+                }
+                let phis = block
+                    .instructions
+                    .iter_mut()
+                    .filter(|inst| inst.class.opcode == Op::Phi);
+                if label == exit.target {
+                    for phi in phis {
+                        let i = phi
+                            .operands
+                            .chunks(2)
+                            .position(|incoming| incoming[1].unwrap_id_ref() == exit.from)
+                            .unwrap();
+                        phi.operands.drain(i * 2..i * 2 + 2);
+                    }
+                } else if label == merge {
+                    for (phi, &value) in phis.zip(&exit.incoming) {
+                        phi.operands
+                            .extend([Operand::IdRef(value), Operand::IdRef(exit.from)]);
+                    }
                 }
             }
         }
     }
-    if escaping.is_empty() {
-        return true;
-    }
-    if escaping.iter().any(|&(_, ty)| !can_be_phi(globals, ty)) {
-        return false;
-    }
-
-    let preds = predecessors(func).remove(&loop_.merge).unwrap_or_default();
-    let mut replacements = FxHashMap::default();
-    let mut phis = Vec::new();
-    for (id, ty) in escaping {
-        let phi_id = super::id(header);
-        replacements.insert(id, phi_id);
-        let incoming = preds
-            .iter()
-            .flat_map(|&pred| [Operand::IdRef(id), Operand::IdRef(pred)])
-            .collect();
-        phis.push(Instruction::new(Op::Phi, Some(ty), Some(phi_id), incoming));
-    }
-
-    for block in &mut func.blocks {
-        let label = block.label_id().unwrap();
-        if loop_.body.contains(&label) {
-            continue;
-        }
-        for inst in &mut block.instructions {
-            if label == loop_.merge && inst.class.opcode == Op::Phi {
-                continue;
-            }
-            for id in inst.operands.iter_mut().filter_map(Operand::id_ref_any_mut) {
-                if let Some(&replacement) = replacements.get(id) {
-                    *id = replacement;
-                }
-            }
-        }
-        if label == loop_.merge {
-            block.instructions.splice(0..0, phis.drain(..));
-        }
-    }
-    true
 }
 
 /// Pointers in `OpPhi` need variable pointers, opaque types are not allowed there at all.
-fn can_be_phi(globals: &FxHashMap<Word, Instruction>, ty: Word) -> bool {
-    let ty = &globals[&ty];
+fn can_be_phi(globals: &FxHashMap<Word, &Instruction>, ty: Word) -> bool {
+    let ty = globals[&ty];
     match ty.class.opcode {
         Op::TypeBool | Op::TypeInt | Op::TypeFloat => true,
         Op::TypeVector | Op::TypeMatrix | Op::TypeArray => {
@@ -587,66 +346,145 @@ fn can_be_phi(globals: &FxHashMap<Word, Instruction>, ty: Word) -> bool {
     }
 }
 
-fn thread_exit(
-    header: &mut ModuleHeader,
-    globals: &FxHashMap<Word, Instruction>,
-    func: &mut Function,
-    loop_: &Loop,
-    label: Word,
-) -> bool {
-    let mut cloned = Vec::new();
-    let (target, incoming) = {
-        let blocks = blocks_by_label(func);
-        let defs = definitions(func);
-        let predecessors = predecessors(func);
-        let Some((path, last)) =
-            find_exit_path(globals, &blocks, &defs, &predecessors, loop_, label)
-        else {
-            return false;
-        };
-        let mut hoisted = FxHashMap::default();
-        let incoming = blocks[&loop_.merge]
-            .instructions
-            .iter()
-            .filter(|inst| inst.class.opcode == Op::Phi)
-            .map(|phi| path.hoist(header, &mut cloned, &mut hoisted, phi_value(phi, last)?))
-            .collect::<Option<Vec<_>>>();
-        let Some(incoming) = incoming else {
-            return false;
-        };
-        let terminator = blocks[&label].instructions.last().unwrap();
-        (terminator.operands[0].unwrap_id_ref(), incoming)
-    };
-
-    let mut incoming = incoming.into_iter();
-    for block in &mut func.blocks {
-        let block_label = block.label_id().unwrap();
-        if block_label == label {
-            let mut terminator = block.instructions.pop().unwrap();
-            terminator.operands[0] = Operand::IdRef(loop_.merge);
-            block.instructions.append(&mut cloned);
-            block.instructions.push(terminator);
+/// Conditions known in the block `label` due to branches dominating it.
+///
+/// This is what makes `while` loops work, where the same condition is used for the back-edge.
+fn dominating_facts(
+    blocks: &FxHashMap<Word, &Block>,
+    preds: &FxHashMap<Word, Vec<Word>>,
+    mut label: Word,
+) -> FxHashMap<Word, bool> {
+    let mut facts = FxHashMap::default();
+    // Loop headers always have several predecessors
+    while let Some(&[pred]) = preds.get(&label).map(Vec::as_slice) {
+        let terminator = blocks[&pred].instructions.last().unwrap();
+        if terminator.class.opcode == Op::BranchConditional {
+            let [condition, if_true, if_false] =
+                [0, 1, 2].map(|i| terminator.operands[i].unwrap_id_ref());
+            if if_true != if_false {
+                facts.entry(condition).or_insert(label == if_true);
+            }
         }
-        let phis = block
-            .instructions
-            .iter_mut()
-            .filter(|inst| inst.class.opcode == Op::Phi);
-        if block_label == target {
-            for phi in phis {
-                let i = phi
-                    .operands
-                    .chunks(2)
-                    .position(|incoming| incoming[1].unwrap_id_ref() == label)
-                    .unwrap();
-                phi.operands.drain(i * 2..i * 2 + 2);
+        label = pred;
+    }
+    facts
+}
+
+/// A path without side effects that starts at a specific edge and ends with leaving the loop.
+struct ExitPath<'a> {
+    globals: &'a FxHashMap<Word, &'a Instruction>,
+    /// Definitions in the function together with labels of blocks they are in
+    defs: &'a FxHashMap<Word, (Word, &'a Instruction)>,
+    /// Labels of the blocks on the path
+    visited: FxHashSet<Word>,
+    /// Values of `OpPhi`s on the path
+    phis: FxHashMap<Word, Word>,
+    /// Values of conditions known at the start of the path
+    facts: FxHashMap<Word, bool>,
+}
+
+impl ExitPath<'_> {
+    /// Follow the edge `from -> to` until reaching the merge block, returns label of the last block.
+    fn follow(
+        &mut self,
+        blocks: &FxHashMap<Word, &Block>,
+        merge: Word,
+        mut from: Word,
+        mut to: Word,
+    ) -> Option<Word> {
+        while to != merge {
+            let block = blocks[&to];
+            if loop_merge(block).is_some() || !self.visited.insert(to) {
+                return None;
             }
-        } else if block_label == loop_.merge {
-            for phi in phis {
-                let value = incoming.next().unwrap();
-                phi.operands
-                    .extend([Operand::IdRef(value), Operand::IdRef(label)]);
+
+            let (terminator, instructions) = block.instructions.split_last().unwrap();
+            let mut phis = Vec::new();
+            for inst in instructions {
+                match inst.class.opcode {
+                    Op::Phi => {
+                        let value = phi_value(inst, from)?;
+                        // `OpPhi`s in the same block can't observe each other
+                        let value = self.phis.get(&value).copied().unwrap_or(value);
+                        phis.push((inst.result_id.unwrap(), value));
+                    }
+                    Op::Line | Op::NoLine | Op::SelectionMerge => {}
+                    _ if instruction_is_pure(inst) => {}
+                    _ => return None,
+                }
             }
+            self.phis.extend(phis);
+
+            from = to;
+            to = match terminator.class.opcode {
+                Op::Branch => terminator.operands[0].unwrap_id_ref(),
+                Op::BranchConditional => {
+                    let condition = self.eval(terminator.operands[0].unwrap_id_ref(), &[])?;
+                    terminator.operands[if condition != 0 { 1 } else { 2 }].unwrap_id_ref()
+                }
+                _ => return None,
+            };
+        }
+        Some(from)
+    }
+
+    /// Returns the value `id` has after following the path, if it is available at its start.
+    fn value_at_start(&self, id: Word) -> Option<Word> {
+        let id = self.phis.get(&id).copied().unwrap_or(id);
+        match self.defs.get(&id) {
+            Some((label, _)) if self.visited.contains(label) => None,
+            // Everything else that is available at the end of the path is available at its start too
+            _ => Some(id),
         }
     }
-    true
+
+    /// Evaluate a boolean or a 32-bit integer nested in the value `id` at `indices`.
+    fn eval(&self, id: Word, indices: &[u32]) -> Option<u32> {
+        if let Some(&value) = self.phis.get(&id) {
+            return self.eval(value, indices);
+        }
+        if let Some(&fact) = self.facts.get(&id) {
+            return Some(u32::from(fact));
+        }
+        let inst = match self.defs.get(&id) {
+            Some((_, inst)) => inst,
+            None => self.globals.get(&id)?,
+        };
+        let eval = |i: usize, indices| self.eval(inst.operands.get(i)?.id_ref_any()?, indices);
+        let literals = |i: usize| {
+            inst.operands[i..]
+                .iter()
+                .map(Operand::unwrap_literal_bit32)
+                .collect::<Vec<_>>()
+        };
+
+        match inst.class.opcode {
+            Op::ConstantTrue => Some(1),
+            Op::ConstantFalse => Some(0),
+            Op::Constant if indices.is_empty() => match inst.operands[0] {
+                Operand::LiteralBit32(value) => Some(value),
+                _ => None,
+            },
+            Op::CompositeConstruct | Op::ConstantComposite => {
+                // Vectors can be constructed from other vectors
+                let ty = self.globals.get(&inst.result_type?)?;
+                let (&first, rest) = indices.split_first()?;
+                (ty.class.opcode != Op::TypeVector).then(|| eval(first as usize, rest))?
+            }
+            Op::CompositeExtract => {
+                let mut nested = literals(1);
+                nested.extend(indices);
+                eval(0, &nested)
+            }
+            Op::CompositeInsert => match indices.strip_prefix(&literals(2)[..]) {
+                Some(rest) => eval(0, rest),
+                None => eval(1, indices),
+            },
+            Op::Bitcast => eval(0, indices),
+            Op::LogicalNot => Some(u32::from(eval(0, &[])? == 0)),
+            Op::IEqual => Some(u32::from(eval(0, &[])? == eval(1, &[])?)),
+            Op::INotEqual => Some(u32::from(eval(0, &[])? != eval(1, &[])?)),
+            _ => None,
+        }
+    }
 }
